@@ -1,5 +1,12 @@
 # Isolation Forest 추론 방식 성능 측정
 
+> **이전 MVP 모델로 잰 기록입니다.** `scripts/benchmark_inference.py`는 이전 학습 경로(`train_model.py`)로 만든 모델을 씁니다.
+> 현재 서빙 모델(`fds-if-v4.0.0`)로는 다시 재지 않았으므로 아래 수치를 현재 성능으로 인용하지 않습니다.
+>
+> 실제 연동은 아래 "10건 마이크로 배치" 제안과 다릅니다. BTS는 `AI_POLL_MS`(기본 60초)마다 새 이벤트가 있는 사용자를
+> 최대 `AI_MAX_USERS_PER_RUN`(500)명 모아 `POST /predict/batch`를 `AI_BATCH_SIZE`(100)건씩 호출하고, 읽기 타임아웃은 10초입니다
+> (ticket-fds-admin `docs/ai-design.md`). 배치 크기를 바꾸려면 BTS 환경변수만 바꾸면 됩니다.
+
 ## 측정 방법
 
 ```powershell
