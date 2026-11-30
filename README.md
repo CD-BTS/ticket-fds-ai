@@ -85,5 +85,7 @@ python -m pytest -q                 # 자동 테스트
 
 ## 참고
 
-- BTS 백엔드에는 아직 이 서버를 호출하는 코드가 없습니다. 연동 시 필요한 변경은 보고서 13절에 있습니다.
+- BTS 백엔드(ticket-fds-admin)는 `AI_ENABLED=true`일 때 `AI_POLL_MS`(기본 60초)마다 `POST /predict/batch`를 호출하고, 점수를 Credit과 정책에 반영합니다(ticket-fds-admin #40, #60, #67).
+  연동 설계는 ticket-fds-admin `docs/ai-design.md`, 이 저장소 쪽 주의 사항은 [docs/docker_and_integration.md](docs/docker_and_integration.md) 6절에 있습니다.
+- 운영 배포에서는 이 서버를 내부망에만 둡니다. 인증이 없으므로 BTS 외에는 호출할 수 없어야 합니다(ticket-fds-demo-ticketing `deploy/`).
 - `train_model.py`, `main.py`, `pack_bundle.py`, `experiment_*.py`, `ml_experiment/` 의 스크립트는 이전 MVP 버전입니다. 현재 실행 경로에서 쓰지 않으며, 각 파일 맨 위에 표시가 있습니다.

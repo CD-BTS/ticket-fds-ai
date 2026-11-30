@@ -49,13 +49,13 @@ BTS 백엔드가 사용자 행동 Feature 6개를 보내면 AI 서버가 원시 
 
 **Feature 정의 v2 에서 바뀐 것은 2번 하나다.**
 
-| | v1 (현재 BTS 백엔드) | v2 (이 모델) |
+| | v1 (이전 BTS 백엔드) | v2 (이 모델, 현재 BTS 백엔드) |
 |---|---|---|
 | `bookingIntervalVariance` | 간격이 1개 이상이면 계산 (간격 1개면 0) | 간격이 **5개 이상**일 때만 계산, 아니면 null |
 
 - 이유: 시도가 2~5건인 계정의 분산은 값이 0 이거나 매우 작게 나와, 반복 시도를 한 계정의 "작은 분산" 과 구별되지 않는다.
-- **BTS 백엔드(`FeatureAggregationService`)는 아직 v1 로 계산한다.** 연동할 때 백엔드를 v2 로 바꿔야 한다 (5절).
-  바꾸기 전에 v1 값을 그대로 보내면 요청은 받아들여지지만, 모델이 학습 때 보지 못한 값(시도가 적은 계정의 0 에 가까운 분산)을 받게 된다.
+- BTS 백엔드(`FeatureAggregationService`)는 v2 로 계산한다 (ticket-fds-admin #40).
+  다른 호출자가 v1 값을 보내면 요청은 받아들여지지만, 모델이 학습 때 보지 못한 값(시도가 적은 계정의 0 에 가까운 분산)을 받게 된다.
 
 ## 3. 결측과 데이터 부족
 
@@ -135,12 +135,15 @@ s >= threshold :  anomalyScore = 0.5 + 0.5 × (s − threshold) / (high − thre
 
 `POST /predict/batch` 는 `{"requests": [...]}` (1~1000건)를 받아 요청 순서대로 결과를 돌려준다. 형식이 잘못된 항목은 전체를 실패시키지 않고 그 항목만 `status: "INVALID"` 와 `errors` 를 담는다.
 
-## 5. BTS 백엔드 연동 시 주의 (후속 이슈)
+## 5. BTS 백엔드 연동
 
-이번 변경은 AI 서버(`ai` 저장소)까지다. 아래는 백엔드 쪽에서 해야 하는 일이다.
+BTS 백엔드(ticket-fds-admin)가 이 명세대로 연동되어 있다. 흐름과 저장 방식은 ticket-fds-admin `docs/ai-design.md`에 있다.
 
-1. **Feature 정의 v2**: `ticket-fds-admin/backend` 의 `FeatureAggregationService.calculate` 에서 간격이 5개 미만이면 `bookingIntervalVariance` 를 null 로 둔다.
-2. **AI 호출과 저장**: 백엔드에는 `/predict` 를 호출하는 코드와 `risk_assessment` 에 저장하는 코드가 아직 없다.
-3. **점수의 뜻이 바뀌었다**: 현재 정책(`PolicyDecisionService`)은 `anomalyScore` 0.40 / 0.70 / 0.85 를 기준으로 쓰고, Credit 은 `anomalyScore × 40` 을 감점한다. 이 값들은 이전 점수 체계를 전제로 한 것이다. 새 점수에서 0.5 가 모델의 탐지 임계값이므로, 0.40 은 "탐지되지 않은 계정의 일부" 까지 포함한다 (합성 데이터에서 정상 계정의 약 14% 가 0.40 이상이었다. `experiments/issue20-final-model/REPORT_FINAL_MODEL.md` 6절).
-4. **`INSUFFICIENT_DATA`** 를 정상이나 0 점으로 저장하지 않는다.
-5. `isAnomaly` 를 쓸지 `anomalyScore` 를 쓸지, 어느 값을 저장할지는 정책 개선 작업에서 정한다. `risk_assessment` 테이블에는 지금 `anomaly_score` 와 `model_version` 만 있다.
+| 항목 | BTS 반영 |
+|---|---|
+| Feature 정의 v2 | `FeatureAggregationService`가 간격 5개 미만이면 `bookingIntervalVariance`를 null로 보낸다 (#40) |
+| AI 호출과 저장 | `AiInferenceClient`가 `POST /predict/batch`를 호출하고, `OK`면 `risk_assessment`에 점수·`modelVersion`·요청 Feature 6개를 저장한다 (#40, #67) |
+| 점수 체계 | 정책 임계값을 이 점수에 맞췄다: `REQUIRE_CAPTCHA` 0.50(모델 탐지 기준, 이전 0.40), `DELAY` 0.70, `RESTRICT` 0.85 + Credit 20 미만. Credit 감점은 0.5 미만 0점, 0.5→1.0 구간에서 0→40점 (#60) |
+| `INSUFFICIENT_DATA` | 점수를 저장하지 않고 정상·0점으로 취급하지 않는다. 시도 이력(`risk_assessment_attempt`)에만 남긴다 (#67) |
+| `isAnomaly`, `rawAnomalyScore` | 저장하지 않는다. 판정은 `anomalyScore`로 한다 (`anomalyScore >= 0.5` ⇔ `isAnomaly`) |
+| `modelVersion` | 저장만 하고 기대 버전과 비교하지 않는다. 모델을 다시 학습하면 BTS 임계값도 함께 확인한다 |

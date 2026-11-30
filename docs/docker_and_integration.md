@@ -75,7 +75,25 @@ docker run -d --name bts-ai-server -p 8000:8000 -v "%cd%\models:/app/models:ro" 
 
 ## 6. 백엔드(Spring Boot) 연동
 
-**현재 BTS 백엔드(`ticket-fds-admin/backend`)에는 AI 서버를 호출하는 코드가 없다.** 아래는 후속 연동 이슈에서 쓸 참고 내용이다.
+BTS 백엔드(`ticket-fds-admin/backend`)의 `AiInferenceClient`가 이 서버의 `POST /predict/batch`를 호출한다(ticket-fds-admin #40).
+흐름과 저장 방식의 정본은 ticket-fds-admin `docs/ai-design.md`이고, 이 절은 AI 서버 쪽에서 알아야 할 내용만 정리한다.
+
+```
+BTS RiskAssessmentScheduler (AI_POLL_MS마다, AI_ENABLED=true일 때만)
+  → 새 이벤트가 있는 사용자의 Feature 6개 집계 (FeatureAggregationService, 최근 30일)
+  → POST /predict/batch (AI_BATCH_SIZE건씩)
+  → OK: risk_assessment 저장 → Credit 재계산 → 다음 정책 판정에 사용
+    INSUFFICIENT_DATA / INVALID: 점수를 저장하지 않고 risk_assessment_attempt에 시도만 기록
+```
+
+| BTS 환경변수 | 기본값 | 뜻 |
+|---|---|---|
+| `AI_ENABLED` | `false` | `true`일 때만 AI를 호출한다. AI 서버 없이도 BTS는 기동한다 |
+| `AI_BASE_URL` | `http://localhost:8000` | 이 서버 주소 (6-1) |
+| `AI_POLL_MS` | `60000` | 평가 주기(ms) |
+| `AI_BATCH_SIZE` | `100` | 한 번의 `/predict/batch` 요청 건수 (이 서버는 1~1000건을 받는다) |
+| `AI_MAX_USERS_PER_RUN` | `500` | 한 주기에 평가할 최대 사용자 수 |
+| `AI_CONNECT_TIMEOUT` / `AI_READ_TIMEOUT` | `PT2S` / `PT10S` | 호출 타임아웃 |
 
 ### 6-1. AI 서버 주소
 
@@ -83,10 +101,13 @@ docker run -d --name bts-ai-server -p 8000:8000 -v "%cd%\models:/app/models:ro" 
 |---|---|
 | 같은 PC에서 직접 실행 | `http://localhost:8000` |
 | 같은 Docker 네트워크의 컨테이너 | `http://bts-ai-server:8000` (컨테이너 이름) |
+| 통합 배포 구성 (ticket-fds-demo-ticketing `deploy/`) | `http://ai:8000`. 포트를 게시하지 않고 외부 통신이 막힌 내부망에만 둔다 |
 | Docker 컨테이너 → 호스트 PC의 AI 서버 | `http://host.docker.internal:8000` |
 | 다른 PC | `http://AI_서버_PC_IP:8000` |
 
-### 6-2. 호출 예시 (참고용. 컴파일·실행 검증을 하지 않았다)
+### 6-2. 요청·응답 타입
+
+BTS의 `AiInferenceClient`가 쓰는 record와 같은 모양이다. 배치 응답 항목에는 `INVALID`일 때 `errors`가 더 붙는다.
 
 ```java
 record AiFeatures(Integer bookingCount, Double avgBookingInterval, Double bookingIntervalVariance,
@@ -110,24 +131,25 @@ record AiPredictResponse(String userId, String status, Double rawAnomalyScore, D
 | 계산 불가 Feature | `null` 로 전달 (`0` 으로 바꾸지 않기) | `0` 은 실제 값으로 해석되어 점수가 왜곡됨 |
 | Feature 이름 | 6개만 (`bookingCount`, `avgBookingInterval`, `bookingIntervalVariance`, `cancelRate`, `cardReuseCount`, `ipBookingDensity`) | 다른 이름이 있으면 422 (이전 MVP 필드 포함) |
 | null 불가 Feature | `bookingCount`, `cardReuseCount`, `ipBookingDensity` | `null` 이면 422 |
-| `bookingIntervalVariance` | 간격 5개 미만이면 `null` (Feature 정의 v2) | 백엔드가 아직 v1 이다. 연동 전에 바꿔야 한다 |
+| `bookingIntervalVariance` | 간격 5개 미만이면 `null` (Feature 정의 v2) | v1 값(간격 1개면 0)은 받아들여지지만 학습 때 보지 못한 값이다. BTS는 v2로 계산한다(`MIN_INTERVALS_FOR_VARIANCE = 5`) |
 | `cancelRate` | 0~1 비율 (백분율 아님) | 범위 초과 시 422 |
 | `userId` | Long, String 모두 가능. 응답은 **항상 문자열** | 응답 DTO를 Long으로 받으면 변환 실패할 수 있음 |
 | `status: INSUFFICIENT_DATA` | 점수·판정이 `null`. **정상이나 0점으로 저장하지 않는다** | 판정하지 않은 계정이 정상으로 기록됨 |
-| `anomalyScore` | 0.5 가 모델의 탐지 임계값. 확률이 아니다 | 기존 정책 기준(0.40 / 0.70 / 0.85)에 그대로 넣으면 의미가 달라진다 |
+| `anomalyScore` | 0.5 가 모델의 탐지 임계값. 확률이 아니다 | 임계값을 다른 점수 체계 기준으로 잡으면 의미가 달라진다. BTS는 #60에서 이 점수에 맞췄다(CAPTCHA 0.50, DELAY 0.70, RESTRICT 0.85 + Credit 20 미만. Credit 감점은 0.5 미만 0점, 1.0이면 40점) |
 
 요청·응답 필드와 점수의 정의는 [POST /predict 명세](predict_feature_spec.md)에 있다.
 
-### 6-4. 연동 테스트 시나리오 (후속 이슈)
+### 6-4. 응답별 BTS 처리
 
-| # | 시나리오 | 기대 결과 |
-|---|---|---|
-| 1 | 정상 사용자 | AI 서버 로그에 `POST /predict ... 200`, `isAnomaly: false` |
-| 2 | 짧고 일정한 간격으로 많이 시도한 사용자 | `isAnomaly: true`, `anomalyScore >= 0.5` |
-| 3 | 시도가 없는 사용자 (`bookingCount` 0) | `INSUFFICIENT_DATA`, 점수 `null`. 백엔드가 이를 어떻게 저장할지 결정 필요 |
-| 4 | 저장 확인 | `risk_assessment` 에 점수와 `modelVersion` 저장 |
-| 5 | AI 서버 중지 | 백엔드가 타임아웃·연결 오류를 별도로 처리 |
-| 6 | 잘못된 요청 | AI는 422. 백엔드 로그에 `errors` 내용이 남는지 |
+| 상황 | BTS 동작 |
+|---|---|
+| `OK` | `risk_assessment`에 점수, `modelVersion`, 요청에 넣은 Feature 6개를 저장하고 Credit을 다시 계산한다 |
+| `INSUFFICIENT_DATA` | 점수를 저장하지 않는다(정상·0점으로 취급하지 않음). `risk_assessment_attempt`에 시도만 남기고, 새 이벤트가 오면 다시 평가한다 |
+| `INVALID` (배치 항목) | 저장하지 않고 `errors`를 경고 로그와 `risk_assessment_attempt`에 남긴다 |
+| 응답 검증 실패 | `userId`·순서가 요청과 다르거나 점수가 0~1 밖이거나 `modelVersion`이 비었거나 30자를 넘으면 `INVALID`로 본다 |
+| 연결 오류·타임아웃·4xx/5xx | 진행 위치를 바꾸지 않고 다음 주기에 다시 시도한다. 시도 이력에는 남기지 않는다 |
+
+- BTS는 응답의 `modelVersion`을 저장만 하고 기대 버전과 비교하지 않는다. 모델을 다시 학습하면 점수 분포가 바뀌므로 BTS 정책 임계값도 함께 확인한다.
 
 ## 7. 문제 해결
 
@@ -152,6 +174,6 @@ record AiPredictResponse(String userId, String status, Double rawAnomalyScore, D
 | `docker run` 후 컨테이너에 실제 HTTP 요청 | 39 / 39 통과, `(healthy)`, uid 10001 로 실행 |
 | 로컬 모델과 Docker 모델 | 임계값·정규화 파라미터 동일, 고정 입력 13건의 원시 점수·정규화 점수·판정 동일 (차이 0) |
 | 모델 파일이 없을 때 | 서버가 시작되지 않고 원인을 출력 |
-| 백엔드와의 실제 연동 | 미확인 (백엔드에 호출 코드가 없다) |
+| 백엔드와의 실제 연동 | 확인. Demo·BTS·이 서버를 함께 띄워 정상 사용자 0.009, 매크로 사용자 0.68 → Credit 31 → `REQUIRE_CAPTCHA` (ticket-fds-admin #40, 2026-11-24). 통합 배포 구성의 내부망 `http://ai:8000`에서도 평가 `OK` (ticket-fds-demo-ticketing #65, 2026-11-26) |
 
 세부 결과는 `experiments/issue20-final-model/REPORT_FINAL_MODEL.md` 와 `experiments/issue20-final-model/output/` 에 있다.

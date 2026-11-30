@@ -66,3 +66,5 @@ curl.exe -X POST http://localhost:8000/predict/batch -H "Content-Type: applicati
 ## 6. 추론 성능 벤치마크
 
 `scripts/benchmark_inference.py` 와 [추론 성능 측정](inference_benchmark.md)은 이전 MVP 모델로 잰 결과입니다. 현재 모델로 다시 재지 않았습니다.
+
+`docs/samples/golden/`의 정답 샘플과 `tests/test_golden_features.py`도 이전 MVP의 7개 Feature 기준입니다([설명](samples/golden/README.md)).
